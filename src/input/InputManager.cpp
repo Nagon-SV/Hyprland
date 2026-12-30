@@ -13,6 +13,7 @@
 #include "../desktop/view/WLSurface.hpp"
 #include "../desktop/view/LayerSurface.hpp"
 #include "../desktop/state/FocusState.hpp"
+#include "../desktop/state/ViewState.hpp"
 #include "../desktop/state/WindowState.hpp"
 #include "../protocols/CursorShape.hpp"
 #include "../protocols/IdleInhibit.hpp"
@@ -53,6 +54,9 @@
 #include "../helpers/MiscFunctions.hpp"
 
 #include "../layout/LayoutManager.hpp"
+#include "../layout/space/Space.hpp"
+#include "../layout/target/Target.hpp"
+#include "../layout/supplementary/TiledBorderHitTest.hpp"
 
 #include "../event/EventBus.hpp"
 
@@ -71,6 +75,54 @@
 using namespace Hyprutils::String;
 
 using namespace Input;
+
+static bool hasActiveModifier() {
+    // Caps Lock and other "sticky" masks are ignored: only real modifiers matter.
+    static constexpr auto ACTIVE_MODS = Input::HL_MODIFIER_SHIFT | Input::HL_MODIFIER_CTRL | Input::HL_MODIFIER_ALT | Input::HL_MODIFIER_META;
+    return static_cast<bool>(Input::mgr()->getModsFromAllKBs() & ACTIVE_MODS);
+}
+
+static std::optional<std::pair<SP<Layout::ITarget>, Layout::eRectCorner>> findTiledBorderResizeTarget(const Vector2D& pos, int grabArea) {
+    if (!Layout::mgr() || grabArea <= 0)
+        return std::nullopt;
+
+    const auto MONITOR = State::monitorState()->query().vec(pos).run();
+    if (!MONITOR)
+        return std::nullopt;
+
+    const auto WORKSPACE = MONITOR->m_activeSpecialWorkspace ? MONITOR->m_activeSpecialWorkspace : MONITOR->m_activeWorkspace;
+    if (!WORKSPACE)
+        return std::nullopt;
+
+    const auto SPACE = WORKSPACE->space();
+    if (!SPACE)
+        return std::nullopt;
+
+    if (Fullscreen::controller()->hasFullscreen(WORKSPACE, true))
+        return std::nullopt;
+
+    std::vector<SP<Layout::ITarget>>                         targets;
+    std::vector<Layout::Supplementary::STiledBorderHitEntry> entries;
+
+    for (const auto& WEAK : SPACE->targets()) {
+        const auto TARGET = WEAK.lock();
+        if (!TARGET || TARGET->floating())
+            continue;
+
+        const auto WINDOW = TARGET->window();
+        if (!WINDOW || !WINDOW->mapped() || WINDOW->isHidden())
+            continue;
+
+        targets.push_back(TARGET);
+        entries.push_back({.box = TARGET->position(), .pseudo = TARGET->isPseudo()});
+    }
+
+    const auto HIT = Layout::Supplementary::findTiledBorderHit(pos, grabArea, entries);
+    if (!HIT || HIT->index >= targets.size())
+        return std::nullopt;
+
+    return std::pair{targets[HIT->index], HIT->corner};
+}
 
 UP<CInputManager>& Input::mgr() {
     static UP<CInputManager> p;
@@ -298,8 +350,6 @@ void CInputManager::mouseMoveUnified(uint32_t time, bool refocus, bool mouse, st
     static auto PFOLLOWONDND          = CConfigValue<Config::BOOL>("misc:always_follow_on_dnd");
     static auto PFLOATBEHAVIOR        = CConfigValue<Config::INTEGER>("input:float_switch_override_focus");
     static auto PMOUSEFOCUSMON        = CConfigValue<Config::BOOL>("misc:mouse_move_focuses_monitor");
-    static auto PRESIZEONBORDER       = CConfigValue<Config::BOOL>("general:resize_on_border");
-    static auto PRESIZECURSORICON     = CConfigValue<Config::BOOL>("general:hover_icon_on_border");
 
     const auto  FOLLOWMOUSE = *PFOLLOWONDND && PROTO::data->dndActive() ? 1 : *PFOLLOWMOUSE;
 
@@ -673,10 +723,7 @@ void CInputManager::mouseMoveUnified(uint32_t time, bool refocus, bool mouse, st
 
     if (pFoundWindow) {
         // change cursor icon if hovering over border
-        if (*PRESIZEONBORDER && *PRESIZECURSORICON && !Fullscreen::controller()->isFullscreen(pFoundWindow) && !pFoundWindow->hasPopupAt(mouseCoords))
-            setCursorIconOnBorder(pFoundWindow);
-        else
-            clearBorderIcon();
+        updateCursorIconOnBorder(pFoundWindow, mouseCoords);
 
         if (FOLLOWMOUSE != 1 && !refocus) {
             if (pFoundWindow != Desktop::focusState()->window() && Desktop::focusState()->window() &&
@@ -727,8 +774,7 @@ void CInputManager::mouseMoveUnified(uint32_t time, bool refocus, bool mouse, st
 
         m_lastFocusOnLS = false;
     } else {
-        if (*PRESIZEONBORDER && *PRESIZECURSORICON)
-            clearBorderIcon();
+        clearBorderIcon();
 
         if (pFoundLayerSurface && (pFoundLayerSurface->m_layerSurface->m_current.keyboardInteractivity != ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE) && FOLLOWMOUSE != 3 &&
             (allowKeyboardRefocus || pFoundLayerSurface->m_layerSurface->m_current.keyboardInteractivity == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE)) {
@@ -750,6 +796,22 @@ void CInputManager::onMouseButton(IPointer::SButtonEvent e, SP<IPointer> mouse) 
     Event::SCallbackInfo info;
     Event::bus()->m_events.input.mouse.button.emit(e, info);
     if (info.cancelled)
+        return;
+
+    if (m_tiledBorderResizeButton != 0) {
+        // While our tiled-border button is held, keep other buttons away from
+        // KeybindManager: it calls endDragTarget() on any mouse event and would
+        // break the drag.
+        if (e.button == m_tiledBorderResizeButton && e.state == WL_POINTER_BUTTON_STATE_RELEASED) {
+            m_tiledBorderResizeButton = 0;
+            if (Layout::mgr()->dragController()->target())
+                Layout::mgr()->endDragTarget();
+            simulateMouseMovement();
+        }
+        return;
+    }
+
+    if (tryBeginTiledBorderResize(e))
         return;
 
     if (e.mouse)
@@ -1917,12 +1979,59 @@ void CInputManager::releaseAllMouseButtons() {
     m_swallowedFocusButtons.clear();
 }
 
-void CInputManager::setCursorIconOnBorder(PHLWINDOW w) {
+bool CInputManager::pointerIsOverTiledWindow(const Vector2D& pos, const IPointer::SButtonEvent* event) {
+    const auto SURFACE = Seat::mgr()->state().pointerFocus.lock();
+    if (!SURFACE)
+        return false;
+
+    const auto WINDOW = Desktop::viewState()->query().type(Desktop::View::VIEW_TYPE_WINDOW).surface(SURFACE).runWindow();
+    if (!WINDOW || !WINDOW->mapped() || WINDOW->isHidden() || WINDOW->isFloating())
+        return false;
+
+    if (WINDOW->hasPopupAt(pos))
+        return false;
+
+    if (event && WINDOW->presentation().checkInputOnDecorations(INPUT_TYPE_BUTTON, pos, *event))
+        return false;
+
+    return true;
+}
+
+bool CInputManager::tryBeginTiledBorderResize(const IPointer::SButtonEvent& e) {
+    static auto        PTILEDBORDERRESIZE = CConfigValue<Config::BOOL>("general:tiled_border_resize");
+    static auto        PTILEDBORDERGRAB   = CConfigValue<Config::INTEGER>("general:tiled_border_grab_area");
+
+    constexpr uint32_t LEFT_BUTTON = 272;
+
+    if (!*PTILEDBORDERRESIZE || e.button != LEFT_BUTTON || e.state != WL_POINTER_BUTTON_STATE_PRESSED)
+        return false;
+
+    if (!Layout::mgr() || Layout::mgr()->dragController()->target() || hasActiveModifier())
+        return false;
+
+    if (PROTO::inputCapture->isCaptured() || SessionLock::mgr()->isSessionLocked())
+        return false;
+
+    const auto POS = getMouseCoordsInternal();
+    if (!pointerIsOverTiledWindow(POS, &e))
+        return false;
+
+    const auto HIT = findTiledBorderResizeTarget(POS, std::clamp<int>(*PTILEDBORDERGRAB, 1, 40));
+    if (!HIT || !HIT->first)
+        return false;
+
+    Layout::mgr()->beginDragTarget(HIT->first, MBIND_RESIZE, HIT->second, true);
+    if (!Layout::mgr()->dragController()->target())
+        return false;
+
+    m_tiledBorderResizeButton = e.button;
+    return true;
+}
+
+std::string CInputManager::borderCursorForWindow(PHLWINDOW w) {
     // ignore X11 OR windows, they shouldn't be touched
-    if (w->backend().isX11() && w->backend().traits().overrideRedirect) {
-        Pointer::Cursor::overrideController()->unsetOverride(Pointer::Cursor::CURSOR_OVERRIDE_WINDOW_EDGE);
-        return;
-    }
+    if (w->backend().isX11() && w->backend().traits().overrideRedirect)
+        return "";
 
     static auto          PEXTENDBORDERGRAB = CConfigValue<Config::INTEGER>("general:extend_border_grab_area");
     const int            BORDERSIZE        = w->presentation().borderSize();
@@ -1958,30 +2067,58 @@ void CInputManager::setCursorIconOnBorder(PHLWINDOW w) {
             direction = Input::borderIconDirection(mouseCoords - box.pos(), box.size(), ROUNDING, BORDERSIZE);
     }
 
-    if (direction == m_borderIconDirection)
+    switch (direction) {
+        case BORDERICON_NONE: return "";
+        case BORDERICON_UP: return "top_side";
+        case BORDERICON_DOWN: return "bottom_side";
+        case BORDERICON_LEFT: return "left_side";
+        case BORDERICON_RIGHT: return "right_side";
+        case BORDERICON_UP_LEFT: return "top_left_corner";
+        case BORDERICON_DOWN_LEFT: return "bottom_left_corner";
+        case BORDERICON_UP_RIGHT: return "top_right_corner";
+        case BORDERICON_DOWN_RIGHT: return "bottom_right_corner";
+    }
+
+    return "";
+}
+
+void CInputManager::setBorderCursor(const std::string& cursor) {
+    if (m_borderCursor == cursor)
         return;
 
-    m_borderIconDirection = direction;
+    m_borderCursor = cursor;
 
-    switch (direction) {
-        case BORDERICON_NONE: Pointer::Cursor::overrideController()->unsetOverride(Pointer::Cursor::CURSOR_OVERRIDE_WINDOW_EDGE); break;
-        case BORDERICON_UP: Pointer::Cursor::overrideController()->setOverride("top_side", Pointer::Cursor::CURSOR_OVERRIDE_WINDOW_EDGE); break;
-        case BORDERICON_DOWN: Pointer::Cursor::overrideController()->setOverride("bottom_side", Pointer::Cursor::CURSOR_OVERRIDE_WINDOW_EDGE); break;
-        case BORDERICON_LEFT: Pointer::Cursor::overrideController()->setOverride("left_side", Pointer::Cursor::CURSOR_OVERRIDE_WINDOW_EDGE); break;
-        case BORDERICON_RIGHT: Pointer::Cursor::overrideController()->setOverride("right_side", Pointer::Cursor::CURSOR_OVERRIDE_WINDOW_EDGE); break;
-        case BORDERICON_UP_LEFT: Pointer::Cursor::overrideController()->setOverride("top_left_corner", Pointer::Cursor::CURSOR_OVERRIDE_WINDOW_EDGE); break;
-        case BORDERICON_DOWN_LEFT: Pointer::Cursor::overrideController()->setOverride("bottom_left_corner", Pointer::Cursor::CURSOR_OVERRIDE_WINDOW_EDGE); break;
-        case BORDERICON_UP_RIGHT: Pointer::Cursor::overrideController()->setOverride("top_right_corner", Pointer::Cursor::CURSOR_OVERRIDE_WINDOW_EDGE); break;
-        case BORDERICON_DOWN_RIGHT: Pointer::Cursor::overrideController()->setOverride("bottom_right_corner", Pointer::Cursor::CURSOR_OVERRIDE_WINDOW_EDGE); break;
+    if (cursor.empty())
+        Pointer::Cursor::overrideController()->unsetOverride(Pointer::Cursor::CURSOR_OVERRIDE_WINDOW_EDGE);
+    else
+        Pointer::Cursor::overrideController()->setOverride(cursor, Pointer::Cursor::CURSOR_OVERRIDE_WINDOW_EDGE);
+}
+
+void CInputManager::updateCursorIconOnBorder(PHLWINDOW w, const Vector2D& coords) {
+    static auto PRESIZEONBORDER    = CConfigValue<Config::BOOL>("general:resize_on_border");
+    static auto PRESIZECURSORICON  = CConfigValue<Config::BOOL>("general:hover_icon_on_border");
+    static auto PTILEDBORDERRESIZE = CConfigValue<Config::BOOL>("general:tiled_border_resize");
+    static auto PTILEDBORDERGRAB   = CConfigValue<Config::INTEGER>("general:tiled_border_grab_area");
+
+    std::string cursor;
+
+    if (*PRESIZEONBORDER && *PRESIZECURSORICON && !Fullscreen::controller()->isFullscreen(w) && !w->hasPopupAt(coords))
+        cursor = borderCursorForWindow(w);
+
+    if (cursor.empty() && *PTILEDBORDERRESIZE && *PRESIZECURSORICON && !Fullscreen::controller()->isFullscreen(w) && !w->hasPopupAt(coords) && w->mapped() && !w->isHidden() &&
+        !w->isFloating() && m_tiledBorderResizeButton == 0 && !hasActiveModifier() && !Layout::mgr()->dragController()->target()) {
+        const auto HIT = findTiledBorderResizeTarget(coords, std::clamp<int>(*PTILEDBORDERGRAB, 1, 40));
+        if (HIT) {
+            const auto CORNER = HIT->second;
+            cursor            = (Layout::edgeLeft(CORNER) || Layout::edgeRight(CORNER)) ? "ew-resize" : "ns-resize";
+        }
     }
+
+    setBorderCursor(cursor);
 }
 
 void CInputManager::clearBorderIcon() {
-    if (m_borderIconDirection == BORDERICON_NONE)
-        return;
-
-    m_borderIconDirection = BORDERICON_NONE;
-    Pointer::Cursor::overrideController()->unsetOverride(Pointer::Cursor::CURSOR_OVERRIDE_WINDOW_EDGE);
+    setBorderCursor("");
 }
 
 void CInputManager::recheckMouseWarpOnMouseInput() {

@@ -242,8 +242,9 @@ namespace Input {
             CHyprSignalListener overrideChanged;
         } m_listeners;
 
-        bool                 m_cursorImageOverridden = false;
-        eBorderIconDirection m_borderIconDirection   = BORDERICON_NONE;
+        bool        m_cursorImageOverridden = false;
+        std::string m_borderCursor;
+        uint32_t    m_tiledBorderResizeButton = 0;
 
         // for click behavior override
         eClickBehaviorMode m_clickBehavior        = CLICKMODE_DEFAULT;
@@ -301,8 +302,12 @@ namespace Input {
         };
         std::vector<UP<SIdleInhibitor>> m_idleInhibitors;
 
-        void                            setCursorIconOnBorder(PHLWINDOW w);
+        void                            updateCursorIconOnBorder(PHLWINDOW w, const Vector2D& coords);
         void                            clearBorderIcon();
+        void                            setBorderCursor(const std::string& cursor);
+        std::string                     borderCursorForWindow(PHLWINDOW w);
+        bool                            pointerIsOverTiledWindow(const Vector2D& pos, const IPointer::SButtonEvent* event);
+        bool                            tryBeginTiledBorderResize(const IPointer::SButtonEvent& event);
 
         // cursor surface
         struct {
