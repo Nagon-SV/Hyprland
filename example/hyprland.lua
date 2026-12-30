@@ -104,6 +104,10 @@ hl.config({
         -- Set to true to enable resizing windows by clicking and dragging on borders and gaps
         resize_on_border = false,
 
+        -- Resize tiled windows by dragging their shared border when there are no gaps
+        tiled_border_resize    = true,
+        tiled_border_grab_area = 8,
+
         -- Please see https://wiki.hypr.land/configuring/extra/tearing/ before you turn this on
         allow_tearing = false,
 
